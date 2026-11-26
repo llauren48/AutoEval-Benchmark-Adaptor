@@ -90,6 +90,69 @@ python -m autoeval_adaptor --config examples/ais_bench_llm_accuracy.json --dry-r
 
 这些由使用方准备，适配器不做检查。
 
+### 2.4 容器化执行环境（Docker）
+
+适配器内置每个 `(tool, subcommand)` 的镜像构建与容器启动能力，默认 `execution=auto`：
+
+- 检测到可用 Docker：自动构建缺失镜像、启动容器，再用 `docker exec` 在容器内执行 AISBench；
+- 未检测到 Docker 或显式传 `--local`：回退本机执行。
+
+| 子命令 | 基镜像 | 镜像 | 容器启动方式 |
+| --- | --- | --- | --- |
+| `llm_accuracy` | `ghcr.io/aisbench/agent-runtime:<版本>-ubuntu24.04-py312-<arch>` | `autoeval/ais_bench-llm_accuracy:<版本>-ubuntu24.04-py312-<arch>` | `--net=host`，无需 docker socket |
+| `harbor_agent` | 同上 | `autoeval/ais_bench-harbor_agent:<版本>-ubuntu24.04-py312-<arch>` | 默认 socket（挂载 `/var/run/docker.sock`）；`--env-isolation dind` 使用 privileged + 独立 dockerd |
+
+镜像构建说明：
+
+- 默认版本 `v3.1-20261013-master`，可用 `benchmark_version` 覆盖；
+- Dockerfile 在基镜像内切换 benchmark tag 并以编辑模式安装（`pip install -e /benchmark`）；
+- 支持安装个人仓/分支的最新代码：`--benchmark-source https://github.com/<owner>/<repo>/tree/<branch>`（或仓库 URL + `--benchmark-ref`）。镜像 tag 与容器名会自动追加 `<owner>-<branch>` 后缀；每次构建都会解析分支最新 commit 作为缓存键，确保拉取最新代码；
+- 同时以编辑模式安装 `autoeval-adaptor` 到 `/opt/autoeval-adaptor`；
+- 构建上下文是适配器仓库根目录，因此构建需在源码 checkout 中执行。
+
+常用命令：
+
+```bash
+# 构建镜像
+autoeval-adaptor --config examples/ais_bench_llm_accuracy.json --build-env
+
+# 用个人仓分支的最新代码构建
+autoeval-adaptor --config examples/ais_bench_llm_accuracy.json --build-env \
+  --benchmark-source https://github.com/SJTUyh/benchmark/tree/autoeval
+
+# 也可用仓库 URL + 分支名
+autoeval-adaptor --config examples/ais_bench_llm_accuracy.json --build-env \
+  --benchmark-source https://github.com/SJTUyh/benchmark --benchmark-ref autoeval
+
+# 构建并启动容器（镜像缺失时自动构建）
+autoeval-adaptor --config examples/ais_bench_harbor_agent.json --start-env
+
+# 查看镜像/容器/环境版本
+autoeval-adaptor --config examples/ais_bench_harbor_agent.json --env-status
+
+# 停止并删除容器
+autoeval-adaptor --config examples/ais_bench_harbor_agent.json --stop-env
+```
+
+> 用个人仓分支构建后，执行与预检也要传相同的 `--benchmark-source/--benchmark-ref`（或写入配置的 `benchmark_repo`/`benchmark_ref`），否则会使用官方版本对应的镜像和容器。分支名含 `/` 时请用仓库 URL + `--benchmark-ref` 传入。
+
+也可直接使用子命令目录下的脚本：
+
+```text
+docker/ais_bench/llm_accuracy/{build.sh,start.sh,stop.sh}
+docker/ais_bench/harbor_agent/{build.sh,start.sh,stop.sh}
+```
+
+挂载约定：
+
+- docker 模式要求 Linux 宿主绝对路径，容器内使用同路径挂载；
+- `work_dir` 自动挂载；
+- `harbor_agent` 自动同路径挂载 `path` 数据集与 `deps_path`；
+- `llm_accuracy` 可用 `datasets_dir` 挂载到 `/benchmark/ais_bench/datasets:ro`；
+- 其它目录用 `mounts: ["/host:/container[:ro]"]` 追加。
+
+`socket` 模式要求 `path`、`deps_path`、`work_dir` 为真实绝对路径（不能含符号链接）；`dind` 要求宿主 Docker >= 20.10（`--cgroupns=host`），不满足时直接报错。
+
 ## 3. 统一配置格式
 
 ### 3.1 顶层结构
@@ -418,14 +481,29 @@ work_dir = 'D:\\...\\outputs\\ais_bench_harbor_agent'
 | `timeout` | number | 否 | 无限制 | 适配器等待子进程的秒数，超时终止并返回 124 |
 | `monitor_port` | int | 否 | `0` | Harbor 监控端口，仅 `harbor_agent` 生效 |
 | `ais_bench_root` | string | 否 | 自动探测 | AISBench 仓库根目录 |
-| `python_executable` | string | 否 | 当前解释器 | 运行 AISBench 的 Python |
+| `python_executable` | string | 否 | 当前解释器 | 本机执行时运行 AISBench 的 Python |
 | `extra_cli_args` | string[] | 否 | `[]` | 追加到 AISBench 命令末尾，如 `["--dump-eval-details"]` |
+| `execution` | string | 否 | `auto` | `auto`（有 Docker 用容器）/`docker`/`local` |
+| `docker_image` | string | 否 | 自动 | 覆盖运行镜像 |
+| `base_image` | string | 否 | 自动 | 覆盖构建设基镜像 |
+| `container_name` | string | 否 | 自动 | 覆盖容器名 |
+| `benchmark_version` | string | 否 | `v3.1-20261013-master` | 镜像 tag 与 Dockerfile 构建参数 |
+| `benchmark_repo` | string | 否 | 空 | 个人仓 URL 或 `.../tree/<ref>` 形式 |
+| `benchmark_ref` | string | 否 | 空 | 个人仓分支/tag；tree URL 中已包含时可省略 |
+| `mounts` | string[] | 否 | `[]` | `host:container[:ro]` 额外挂载 |
+| `env_isolation` | string | 否 | `socket` | 仅 `harbor_agent`：`socket`/`dind` |
+| `case_images` | string | 否 | 空 | 仅 dind：`docker save` 镜像包 |
+| `datasets_dir` | string | 否 | 空 | 仅 `llm_accuracy`：挂到 `/benchmark/ais_bench/datasets:ro` |
+| `keep_container` | bool | 否 | `true` | 运行结束后保留容器 |
 
 ## 7. 命令行
 
 ```text
 autoeval-adaptor --config <json> [--dry-run | --preflight-only | --collect-results]
                  [--result-dir DIR] [--output PATH] [--skip-preflight]
+                 [--local] [--build-env | --start-env | --stop-env | --env-status]
+                 [--force-rebuild] [--env-isolation socket|dind]
+                 [--benchmark-source URL] [--benchmark-ref REF]
                  [--work-dir DIR] [--ais-bench-root DIR] [--python EXE]
 ```
 
@@ -441,6 +519,15 @@ autoeval-adaptor --config <json> [--dry-run | --preflight-only | --collect-resul
 | `--work-dir` | 覆盖 `params.work_dir` |
 | `--ais-bench-root` | 覆盖 `params.ais_bench_root` |
 | `--python` | 覆盖 `params.python_executable` |
+| `--local` | 强制本机执行 |
+| `--build-env` | 构建当前子命令对应的镜像 |
+| `--start-env` | 构建（缺失时）并启动容器 |
+| `--stop-env` | 停止并删除容器 |
+| `--env-status` | 打印镜像/容器/环境版本状态 |
+| `--force-rebuild` | 配合 `--build-env` 使用 `--no-cache` |
+| `--env-isolation` | 覆盖 `params.env_isolation`（仅 `harbor_agent`） |
+| `--benchmark-source` | 用个人仓分支源码构建，支持 `.../tree/<ref>` 或仓库 URL |
+| `--benchmark-ref` | 个人仓分支/tag，配合 `--benchmark-source` |
 
 `--dry-run`、`--preflight-only`、`--collect-results` 互斥；`--result-dir` / `--output` 只能与 `--collect-results` 一起使用。
 

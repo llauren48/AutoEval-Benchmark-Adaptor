@@ -55,6 +55,7 @@ def _write_config(tmp_path, benchmark, tool="ais_bench", subcommand="llm_accurac
             "datasets": ["gpqa_gen_0_shot_cot_chat_prompt"],
             "work_dir": str(tmp_path / "run"),
             "ais_bench_root": str(benchmark),
+            "execution": "local",
         },
     }
     path = tmp_path / "config.json"
@@ -149,6 +150,7 @@ def _write_harbor_config(tmp_path, benchmark):
             "dataset_abbr": "harbor_demo",
             "work_dir": str(tmp_path / "run"),
             "ais_bench_root": str(benchmark),
+            "execution": "local",
         },
     }
     path = tmp_path / "harbor.json"
@@ -307,3 +309,92 @@ def test_normal_run_passes_adapter_to_execute(tmp_path, monkeypatch):
 
     assert main(["--config", str(config_path), "--skip-preflight"]) == 0
     assert captured["adapter"] is not None
+
+
+def test_env_status_prints_json(tmp_path, capsys, monkeypatch):
+    import autoeval_adaptor.cli as cli
+
+    benchmark = make_fake_benchmark(tmp_path)
+    config_path = _write_config(tmp_path, benchmark)
+    monkeypatch.setattr(
+        cli,
+        "status",
+        lambda spec, params, docker: {
+            "container": spec.container_name,
+            "container_state": "running",
+        },
+    )
+
+    assert main(["--config", str(config_path), "--env-status"]) == 0
+    assert '"container_state": "running"' in capsys.readouterr().out
+
+
+def test_build_env_invokes_build(tmp_path, monkeypatch):
+    import autoeval_adaptor.cli as cli
+
+    benchmark = make_fake_benchmark(tmp_path)
+    config_path = _write_config(tmp_path, benchmark)
+    calls = []
+    monkeypatch.setattr(
+        cli,
+        "build_image",
+        lambda spec, force=False: calls.append((spec.image, force)),
+    )
+
+    assert main(["--config", str(config_path), "--build-env", "--force-rebuild"]) == 0
+    assert calls and calls[0][1] is True
+    assert calls[0][0].startswith("autoeval/ais_bench-llm_accuracy:")
+
+
+def test_build_env_with_personal_branch(tmp_path, monkeypatch):
+    import autoeval_adaptor.cli as cli
+
+    benchmark = make_fake_benchmark(tmp_path)
+    config_path = _write_config(tmp_path, benchmark)
+    calls = []
+    monkeypatch.setattr(cli, "build_image", lambda spec, force=False: calls.append(spec))
+
+    assert (
+        main(
+            [
+                "--config",
+                str(config_path),
+                "--build-env",
+                "--benchmark-source",
+                "https://github.com/SJTUyh/benchmark/tree/autoeval",
+            ]
+        )
+        == 0
+    )
+    spec = calls[0]
+    assert spec.benchmark_ref == "autoeval"
+    assert spec.benchmark_repo == "https://github.com/SJTUyh/benchmark.git"
+    assert spec.image.endswith("-SJTUyh-autoeval")
+
+
+def test_start_and_stop_env_dispatch(tmp_path, monkeypatch):
+    import autoeval_adaptor.cli as cli
+
+    benchmark = make_fake_benchmark(tmp_path)
+    config_path = _write_config(tmp_path, benchmark)
+    started = []
+    stopped = []
+    monkeypatch.setattr(
+        cli, "ensure_container", lambda spec, params, docker: started.append(spec)
+    )
+    monkeypatch.setattr(cli, "stop_container", lambda spec: stopped.append(spec))
+
+    assert main(["--config", str(config_path), "--start-env"]) == 0
+    assert main(["--config", str(config_path), "--stop-env"]) == 0
+    assert started and stopped
+    assert started[0].container_name == stopped[0].container_name
+
+
+def test_local_flag_keeps_execution_local(tmp_path, capsys):
+    benchmark = make_fake_benchmark(tmp_path)
+    config_path = _write_config(tmp_path, benchmark)
+
+    assert main(["--config", str(config_path), "--dry-run", "--local"]) == 0
+    out = capsys.readouterr().out
+    assert "execution: local" in out
+    assert "docker exec" not in out
